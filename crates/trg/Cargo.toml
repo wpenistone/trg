@@ -1,0 +1,15 @@
+[package]
+name = "trg"
+description = "Task & Resource Governor: continuous resource allocation, tail-latency CVaR SLOs, USL scaling, and log-space contextual routing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+keywords = ["governor", "scheduler", "concurrency", "latency", "resource-management"]
+categories = ["algorithms", "concurrency", "os"]
+
+[lints]
+workspace = true

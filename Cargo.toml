@@ -1,0 +1,27 @@
+[workspace]
+members = [
+  "crates/trg",
+  "crates/trg-host",
+  "crates/trg-bench",
+  "crates/trg-ffi",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/trg-rs/trg"
+homepage = "https://github.com/trg-rs/trg"
+rust-version = "1.88"
+
+[workspace.lints.clippy]
+module_inception = "allow"
+
+[workspace.dependencies]
+trg = { version = "0.1.0", path = "crates/trg" }
+trg-host = { version = "0.1.0", path = "crates/trg-host" }
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"

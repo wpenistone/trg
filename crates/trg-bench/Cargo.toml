@@ -1,0 +1,26 @@
+[package]
+name = "trg-bench"
+description = "TRG Bench: paired A/B benchmarking, multi-objective RSS/CPU/energy/p99 gates, contention load actors, bare-metal workers, and MCP tooling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+readme = "../trg/README.md"
+keywords = ["benchmark", "performance", "latency", "energy", "mcp"]
+categories = ["command-line-utilities", "development-tools::profiling"]
+
+[[bin]]
+name = "trg"
+path = "src/main.rs"
+
+[dependencies]
+trg = { workspace = true }
+trg-host = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[lints]
+workspace = true

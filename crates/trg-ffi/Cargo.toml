@@ -1,0 +1,22 @@
+[package]
+name = "trg-ffi"
+description = "C ABI and Bun/Python/Zig FFI bindings for the TRG adaptive runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+readme = "../trg/README.md"
+keywords = ["ffi", "c-abi", "bun", "governor", "runtime"]
+categories = ["api-bindings", "concurrency"]
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+trg = { workspace = true }
+trg-host = { workspace = true }
+
+[lints]
+workspace = true

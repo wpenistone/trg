@@ -1,0 +1,11 @@
+{
+  "name": "@trg-rs/bun",
+  "version": "0.1.0",
+  "description": "Zero-dependency Bun FFI bindings for TRG (Task & Resource Governor)",
+  "type": "module",
+  "main": "index.ts",
+  "scripts": {
+    "test": "bun test"
+  },
+  "license": "MIT"
+}

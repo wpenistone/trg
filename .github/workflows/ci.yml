@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace --quiet
+      - name: CLI smoke check
+        run: cargo run --quiet -p trg-bench --bin trg -- doctor
+      - name: Build FFI shared library
+        run: cargo build -p trg-ffi
+      - uses: oven-sh/setup-bun@v2
+      - name: Bun FFI test
+        working-directory: bindings/bun
+        run: bun test
+
+  cross-linux-musl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl,x86_64-unknown-linux-musl
+      - run: cargo check --workspace --target x86_64-unknown-linux-musl
+      - run: cargo check --workspace --target aarch64-unknown-linux-musl
