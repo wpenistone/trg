@@ -1,6 +1,6 @@
 [package]
 name = "trg-bench"
-description = "TRG Bench: paired A/B benchmarking, multi-objective RSS/CPU/energy/p99 gates, contention load actors, bare-metal workers, and MCP tooling"
+description = "Paired A/B benchmark harness, contention load runner, single-tenant worker, and MCP server for TRG"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

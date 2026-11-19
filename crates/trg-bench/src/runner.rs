@@ -18,7 +18,7 @@ use crate::stats::{Dist, PairedComparison, thermal_drift_ratio};
 const DEFAULT_TDP_WATTS: f64 = 45.0;
 const MIN_P99_SAMPLES: usize = 100;
 
-/// Inspect host hardware, OS sensors, and isolation readiness for trustworthy benchmarking.
+/// Inspect host hardware, OS sensors, and isolation readiness.
 pub fn run_doctor(fast: bool) -> AgentResponse {
     let host = HostIdentity::capture(fast);
     let p0 = ProcessSnap::capture();

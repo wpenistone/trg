@@ -311,8 +311,8 @@ fn main() {
     };
 
     let resp = run_in_process_paired(
-        "trg_showdown",
-        "showdown",
+        "trg_ab",
+        "paired_ab",
         &scenarios,
         &suite,
         &gate,

@@ -36,7 +36,7 @@ impl Verdict {
     }
 }
 
-/// Actionable hint telling a developer or coding agent what to do next.
+/// Suggested follow-up step attached to a benchmark response.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Recommendation {
     pub code: String,

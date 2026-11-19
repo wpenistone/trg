@@ -5,9 +5,9 @@ import { resolve } from "node:path";
 export enum PolicyPreset {
   Interactive = 0,
   Balanced = 1,
-  BatterySaver = 2,
-  QuietBackground = 3,
-  BatchThroughput = 4,
+  Efficiency = 2,
+  Background = 3,
+  Batch = 4,
 }
 
 export enum QosTier {

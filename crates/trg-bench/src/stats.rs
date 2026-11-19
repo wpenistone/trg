@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
-/// Robust non-parametric distribution summary (`p99` reported once `n >= 100`).
+/// Non-parametric distribution summary (`p99` reported once `n >= 100`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Dist {
     pub n: usize,
@@ -22,7 +22,7 @@ pub struct Dist {
 }
 
 impl Dist {
-    /// Summarize finite sample values into robust quantiles and MAD dispersion.
+    /// Summarize finite sample values into quantiles and MAD dispersion.
     pub fn from_values(values: &[f64]) -> Self {
         let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
         if sorted.is_empty() {

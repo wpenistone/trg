@@ -15,9 +15,7 @@ pub use agent::{
     AgentResponse, HostIdentity, Recommendation, ScenarioReport, SensorSummary, Verdict,
     compare_sensors,
 };
-pub use diagnose::{
-    DiagnosticFinding, DiagnosticReport, FlightInspection, inspect_flight_file, run_diagnose,
-};
+pub use diagnose::{Diagnosis, Finding, FlightInspection, inspect_flight_file, run_diagnose};
 pub use history::{HistoryEntry, RunStore};
 pub use load::LoadGuard;
 pub use manifest::{BenchManifest, GateConfig, LoadKind, ScenarioSpec, SubjectConfig, SuiteConfig};

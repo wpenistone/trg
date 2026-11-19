@@ -6,26 +6,25 @@ use trg::{Claim, Decision, Reason, Release};
 use crate::hardware::WorkClass;
 use crate::qos::PriorityClass;
 
-/// Declarative work descriptor for zero-boilerplate governed execution.
+/// Work unit specification passed to [`crate::Host::run`] and [`crate::Host::run_paths`].
 #[derive(Clone, Debug)]
 pub struct Task {
-    /// Target actuator ID (auto-registered on first use if absent).
+    /// Target actuator ID; auto-registered on first use if absent.
     pub actuator: String,
     /// Operation or router group name.
     pub op: String,
-    /// Number of work units (items, files, bytes, or `1` for scalar tasks).
+    /// Work item count (clamped to `>= 1`).
     pub units: usize,
-    /// Underlying governor claim synthesized for this task.
     pub claim: Claim,
-    /// Default switch resistance applied to auto-registered path variants.
+    /// Switch resistance applied to auto-registered path variants.
     pub switch_cost: f64,
-    /// `true` when this task is interactive and should preempt background slack work.
+    /// When `true`, enters [`crate::FocusGuard`] and preempts background slack work.
     pub is_interactive: bool,
-    /// Optional explicit OS priority override; `None` enables closed-loop dynamic QoS routing.
+    /// Explicit thread QoS override; `None` selects QoS via the per-op router.
     pub qos: Option<PriorityClass>,
-    /// Optional latency SLO ceiling auto-fed from observed operation tail latency.
+    /// Latency SLO ceiling; feeds `Claim::slo` from observed operation tail latency.
     pub slo: Option<Duration>,
-    /// Roofline workload class bounding hardware thread count.
+    /// Hardware scaling class bounding the thread ceiling.
     pub work_class: WorkClass,
 }
 
@@ -75,7 +74,7 @@ impl Task {
         self
     }
 
-    /// Attach a declarative latency SLO ceiling driven automatically by observed tail latency.
+    /// Zero duration is ignored.
     pub fn slo(mut self, budget: Duration) -> Self {
         if !budget.is_zero() {
             self.slo = Some(budget);
@@ -84,7 +83,6 @@ impl Task {
         self
     }
 
-    /// Set the roofline [`WorkClass`] bounding this task's hardware thread ceiling.
     pub fn work_class(mut self, class: WorkClass) -> Self {
         self.work_class = class;
         self

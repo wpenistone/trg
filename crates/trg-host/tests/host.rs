@@ -866,8 +866,7 @@ fn dynamic_qos_routing_adapts_to_power_urgency_and_evacuates_fault_storms() {
 fn policy_slo_traces_par_chunks_unified_span_and_autosave_calibration() {
     use std::sync::Mutex;
     use trg_host::{
-        Budget, DecisionTrace, Host, Policy, PolicyPreset, Reason, Resource, WorkClass,
-        current_thread_qos,
+        Budget, DecisionTrace, Host, Policy, PolicyPreset, Reason, WorkClass, current_thread_qos,
     };
 
     let base = std::env::temp_dir().join(format!("trg-phase2b-{}", std::process::id()));
@@ -937,11 +936,11 @@ fn policy_slo_traces_par_chunks_unified_span_and_autosave_calibration() {
         assert_eq!(sum.load(Ordering::Relaxed), 512 * 513 / 2);
         assert!(saw_qos.load(Ordering::Relaxed) >= 1);
 
-        // Live policy switching works at runtime.
-        let saver = Policy::from_preset(PolicyPreset::BatterySaver);
-        host.set_policy(saver);
-        assert_eq!(host.policy().preset, PolicyPreset::BatterySaver);
-        assert_eq!(Resource::POWER, "power");
+        // Switching to Efficiency raises power weight and lowers urgency weight.
+        let eff = Policy::from_preset(PolicyPreset::Efficiency);
+        host.set_policy(eff);
+        let active = host.policy();
+        assert!(active.power_weight > active.urgency_weight);
     }
 
     // Last Host clone dropped -> auto_save_calibration wrote the snapshot cleanly.

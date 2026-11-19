@@ -1,34 +1,28 @@
 use crate::budget::{Budget, Resource};
 
-/// High-level operating intent presets mapping into governor and router weights.
+/// Weight presets for governor urgency and resource pricing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PolicyPreset {
-    /// Minimize interactive tail latency; tolerate higher power draw.
+    /// High urgency and tail-risk weights; low power weight.
     Interactive,
-    /// Balance responsiveness, throughput, memory, and battery evenly.
+    /// Unit weights across urgency, power, memory, and tail risk.
     Balanced,
-    /// Prioritize energy efficiency and E-core placement over peak speed.
-    BatterySaver,
-    /// Yield aggressively to foreground peers and minimize footprint.
-    QuietBackground,
-    /// Maximize sustained aggregate throughput over single-op latency.
-    BatchThroughput,
+    /// High power weight (3x) and lower urgency (0.5x).
+    Efficiency,
+    /// Low urgency (0.25x); elevated power (2x) and memory (1.5x) weights.
+    Background,
+    /// Elevated urgency (1.5x) with low power (0.5x) and tail-risk (0.25x) weights.
+    Batch,
 }
 
-/// Composable runtime intent combining a preset, resource weights, and explicit budgets.
+/// Runtime weight vector and explicit [`Budget`] limits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Policy {
-    /// Base intent profile.
     pub preset: PolicyPreset,
-    /// Explicit quantitative SLO and resource ceilings.
     pub budget: Budget,
-    /// Multiplier applied to time urgency during routing and scheduling.
     pub urgency_weight: f64,
-    /// Multiplier applied to power and thermal price terms.
     pub power_weight: f64,
-    /// Multiplier applied to memory pressure price terms.
     pub memory_weight: f64,
-    /// Weight applied to tail-latency risk (CVaR over mean) in routing.
     pub tail_risk_weight: f64,
 }
 
@@ -39,14 +33,13 @@ impl Default for Policy {
 }
 
 impl Policy {
-    /// Build a policy from a named [`PolicyPreset`].
     pub fn from_preset(preset: PolicyPreset) -> Self {
         let (urgency_weight, power_weight, memory_weight, tail_risk_weight) = match preset {
             PolicyPreset::Interactive => (4.0, 0.25, 1.0, 2.0),
             PolicyPreset::Balanced => (1.0, 1.0, 1.0, 1.0),
-            PolicyPreset::BatterySaver => (0.5, 3.0, 1.0, 0.5),
-            PolicyPreset::QuietBackground => (0.25, 2.0, 1.5, 0.5),
-            PolicyPreset::BatchThroughput => (1.5, 0.5, 1.0, 0.25),
+            PolicyPreset::Efficiency => (0.5, 3.0, 1.0, 0.5),
+            PolicyPreset::Background => (0.25, 2.0, 1.5, 0.5),
+            PolicyPreset::Batch => (1.5, 0.5, 1.0, 0.25),
         };
         Self {
             preset,
@@ -58,31 +51,30 @@ impl Policy {
         }
     }
 
-    /// Attach explicit latency, memory, power, and thermal [`Budget`] limits.
     pub fn with_budget(mut self, budget: Budget) -> Self {
         self.budget = budget;
         self
     }
 
-    /// Override the time-urgency weight (`>= 0.0`).
+    /// Ignored if negative or non-finite.
     pub fn urgency_weight(mut self, weight: f64) -> Self {
         self.urgency_weight = non_neg_finite(self.urgency_weight, weight);
         self
     }
 
-    /// Override the power/thermal price weight (`>= 0.0`).
+    /// Ignored if negative or non-finite.
     pub fn power_weight(mut self, weight: f64) -> Self {
         self.power_weight = non_neg_finite(self.power_weight, weight);
         self
     }
 
-    /// Override the memory price weight (`>= 0.0`).
+    /// Ignored if negative or non-finite.
     pub fn memory_weight(mut self, weight: f64) -> Self {
         self.memory_weight = non_neg_finite(self.memory_weight, weight);
         self
     }
 
-    /// Override the tail-risk weight (`>= 0.0`).
+    /// Ignored if negative or non-finite.
     pub fn tail_risk_weight(mut self, weight: f64) -> Self {
         self.tail_risk_weight = non_neg_finite(self.tail_risk_weight, weight);
         self

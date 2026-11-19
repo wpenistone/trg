@@ -47,7 +47,7 @@ pub unsafe extern "C" fn trg_host_free(host: *mut TrgHost) {
     }
 }
 
-/// Switch operating policy preset (`0=Interactive, 1=Balanced, 2=BatterySaver, 3=QuietBackground, 4=BatchThroughput`).
+/// Switch policy preset (`0=Interactive, 1=Balanced, 2=Efficiency, 3=Background, 4=Batch`).
 ///
 /// # Safety
 /// `host` must be null or a live pointer returned by `trg_host_new`.
@@ -206,9 +206,9 @@ fn decode_preset(preset: u8) -> Option<PolicyPreset> {
     match preset {
         0 => Some(PolicyPreset::Interactive),
         1 => Some(PolicyPreset::Balanced),
-        2 => Some(PolicyPreset::BatterySaver),
-        3 => Some(PolicyPreset::QuietBackground),
-        4 => Some(PolicyPreset::BatchThroughput),
+        2 => Some(PolicyPreset::Efficiency),
+        3 => Some(PolicyPreset::Background),
+        4 => Some(PolicyPreset::Batch),
         _ => None,
     }
 }

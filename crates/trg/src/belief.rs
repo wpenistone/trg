@@ -15,7 +15,7 @@ impl Belief {
         self.spread.map(|s| s * MAD_TO_SIGMA)
     }
 
-    // Huber-Minimax robust update + two-sided Page-Hinkley CUSUM regime-shift detector.
+    // Huber-capped location update with two-sided Page-Hinkley CUSUM shift detection.
     pub(crate) fn fold(&mut self, reading: f64, weight: Option<f64>) {
         if !reading.is_finite() {
             return;

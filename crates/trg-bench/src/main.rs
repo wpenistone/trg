@@ -193,7 +193,7 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 
 fn print_usage() {
     eprintln!(
-        "trg — trustworthy paired benchmarking, root-cause diagnosis, bare-metal workers, and MCP tooling
+        "trg — paired A/B benchmarking, trace diagnosis, remote workers, and MCP server
 
 USAGE:
   trg doctor [--full-probe]

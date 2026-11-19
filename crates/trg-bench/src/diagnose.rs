@@ -26,9 +26,9 @@ pub struct FlightInspection {
     pub timeline: String,
 }
 
-/// One prioritized root-cause finding emitted by `trg diagnose`.
+/// Single finding emitted by `trg diagnose`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DiagnosticFinding {
+pub struct Finding {
     pub severity: String,
     pub category: String,
     pub scenario: String,
@@ -36,15 +36,15 @@ pub struct DiagnosticFinding {
     pub action: String,
 }
 
-/// Structured root-cause diagnosis correlating benchmark telemetry with `.trgl` flight traces.
+/// Diagnosis correlating benchmark telemetry with `.trgl` traces.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DiagnosticReport {
+pub struct Diagnosis {
     pub schema_version: u32,
     pub project: String,
     pub run_id: String,
     pub verdict: Verdict,
     pub summary: String,
-    pub findings: Vec<DiagnosticFinding>,
+    pub findings: Vec<Finding>,
     pub flights: Vec<FlightInspection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_command: Option<String>,
@@ -129,9 +129,9 @@ pub fn run_diagnose(
     suite_name: &str,
     fast: bool,
     explicit_flight: Option<&Path>,
-) -> DiagnosticReport {
+) -> Diagnosis {
     if let Err(msg) = manifest.validate() {
-        return DiagnosticReport {
+        return Diagnosis {
             schema_version: 1,
             project: manifest.project.clone(),
             run_id: String::from("error"),
@@ -183,7 +183,7 @@ pub fn run_diagnose(
         Some(String::from("trg screen"))
     };
 
-    DiagnosticReport {
+    Diagnosis {
         schema_version: 1,
         project: manifest.project.clone(),
         run_id: latest.run_id,
@@ -199,14 +199,14 @@ fn analyze_run(
     manifest: &BenchManifest,
     run: &AgentResponse,
     flights: &[FlightInspection],
-) -> Vec<DiagnosticFinding> {
+) -> Vec<Finding> {
     let mut findings = Vec::new();
     for rep in &run.scenarios {
         diagnose_scenario(manifest, rep, &mut findings);
     }
     for fl in flights {
         if !fl.incidents.is_empty() || !fl.root_causes.is_empty() {
-            findings.push(DiagnosticFinding {
+            findings.push(Finding {
                 severity: "medium".into(),
                 category: "governor_flight".into(),
                 scenario: fl.path.clone(),
@@ -227,14 +227,10 @@ fn analyze_run(
     findings
 }
 
-fn diagnose_scenario(
-    manifest: &BenchManifest,
-    rep: &ScenarioReport,
-    out: &mut Vec<DiagnosticFinding>,
-) {
+fn diagnose_scenario(manifest: &BenchManifest, rep: &ScenarioReport, out: &mut Vec<Finding>) {
     let gates = &manifest.gates;
     if !rep.correctness_ok {
-        out.push(DiagnosticFinding {
+        out.push(Finding {
             severity: "critical".into(),
             category: "correctness".into(),
             scenario: rep.scenario_id.clone(),
@@ -245,7 +241,7 @@ fn diagnose_scenario(
     if let Some(drift) = thermal_drift_ratio(&rep.raw_wall_us)
         && drift > gates.max_relative_mad.max(0.15)
     {
-        out.push(DiagnosticFinding {
+        out.push(Finding {
             severity: "high".into(),
             category: "thermal_drift".into(),
             scenario: rep.scenario_id.clone(),
@@ -258,7 +254,7 @@ fn diagnose_scenario(
         });
     }
     if rep.wall_us.relative_mad > gates.max_relative_mad {
-        out.push(DiagnosticFinding {
+        out.push(Finding {
             severity: "high".into(),
             category: "noise".into(),
             scenario: rep.scenario_id.clone(),
@@ -270,7 +266,7 @@ fn diagnose_scenario(
         });
     }
     if rep.sensors.major_page_faults_total.is_some_and(|m| m > 0) {
-        out.push(DiagnosticFinding {
+        out.push(Finding {
             severity: "high".into(),
             category: "major_page_faults".into(),
             scenario: rep.scenario_id.clone(),
@@ -282,7 +278,7 @@ fn diagnose_scenario(
         });
     }
     if rep.wall_us.p50 > 0.0 && rep.wall_us.p95 / rep.wall_us.p50 > 2.5 {
-        out.push(DiagnosticFinding {
+        out.push(Finding {
             severity: "medium".into(),
             category: "tail_latency".into(),
             scenario: rep.scenario_id.clone(),
@@ -299,7 +295,7 @@ fn diagnose_scenario(
     if let Some(deg) = rep.contention_degradation
         && deg > gates.max_contention_degradation.unwrap_or(1.5)
     {
-        out.push(DiagnosticFinding {
+        out.push(Finding {
             severity: "high".into(),
             category: "contention".into(),
             scenario: rep.scenario_id.clone(),
@@ -316,7 +312,7 @@ fn diagnose_scenario(
         && let Some(ref sd) = paired.sensor_delta
     {
         if sd.rss_delta_mb.is_some_and(|d| d > 16.0) {
-            out.push(DiagnosticFinding {
+            out.push(Finding {
                 severity: "medium".into(),
                 category: "rss_growth".into(),
                 scenario: rep.scenario_id.clone(),
@@ -334,7 +330,7 @@ fn diagnose_scenario(
                 .and_then(|b| b.joules_per_op)
                 .is_some_and(|bj| bj > 0.0 && sd.joules_per_op_delta.unwrap_or(0.0) / bj > 0.15)
         {
-            out.push(DiagnosticFinding {
+            out.push(Finding {
                 severity: "medium".into(),
                 category: "energy_regression".into(),
                 scenario: rep.scenario_id.clone(),

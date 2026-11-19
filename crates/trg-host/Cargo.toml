@@ -1,6 +1,6 @@
 [package]
 name = "trg-host"
-description = "Hardware calibration, OS sensors, lock-free mmap peer coordination, async/sync adaptive runtime controls, and dynamic QoS routing for TRG"
+description = "OS sensors, hardware probes, memory-mapped peer coordination, thread QoS, and sync/async runtime for TRG"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

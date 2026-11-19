@@ -25,7 +25,7 @@ impl Cadence {
         Self::default()
     }
 
-    /// Fold one observed execution duration in nanoseconds into both robust center and tail trackers.
+    /// Fold one execution duration in nanoseconds into center and tail estimators.
     pub fn record_duration(&mut self, duration_ns: f64) {
         if duration_ns.is_finite() && duration_ns >= 0.0 {
             self.duration_ns.fold(duration_ns, None);

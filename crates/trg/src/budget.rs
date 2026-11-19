@@ -17,66 +17,58 @@ impl Resource {
     }
 }
 
-/// Declarative latency, memory, power, thermal, and energy limits.
+/// Latency, memory, power, thermal, and energy ceilings.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Budget {
-    /// Target p95 latency ceiling in nanoseconds.
     pub p95_ns: Option<f64>,
-    /// Target p99 latency ceiling in nanoseconds.
     pub p99_ns: Option<f64>,
-    /// Hard resident memory ceiling in bytes.
     pub max_memory_bytes: Option<usize>,
-    /// Sustained package power budget in watts.
     pub max_power_watts: Option<f64>,
-    /// Thermal ceiling in degrees Celsius.
     pub thermal_ceiling_c: Option<f64>,
-    /// Target energy ceiling per completed operation in joules.
     pub max_joules_per_op: Option<f64>,
 }
 
 impl Budget {
-    /// Create an unbounded budget with all limits absent.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Set the p95 latency ceiling in nanoseconds.
+    /// Values `<= 0.0` or non-finite clear the bound to `None`.
     pub fn p95_ns(mut self, ns: f64) -> Self {
         self.p95_ns = positive_finite(ns);
         self
     }
 
-    /// Set the p99 latency ceiling in nanoseconds.
+    /// Values `<= 0.0` or non-finite clear the bound to `None`.
     pub fn p99_ns(mut self, ns: f64) -> Self {
         self.p99_ns = positive_finite(ns);
         self
     }
 
-    /// Set the resident memory ceiling in bytes.
     pub fn max_memory_bytes(mut self, bytes: usize) -> Self {
         self.max_memory_bytes = Some(bytes);
         self
     }
 
-    /// Set the sustained power budget in watts.
+    /// Values `<= 0.0` or non-finite clear the bound to `None`.
     pub fn max_power_watts(mut self, watts: f64) -> Self {
         self.max_power_watts = positive_finite(watts);
         self
     }
 
-    /// Set the thermal ceiling in degrees Celsius.
+    /// Values `<= 0.0` or non-finite clear the bound to `None`.
     pub fn thermal_ceiling_c(mut self, celsius: f64) -> Self {
         self.thermal_ceiling_c = positive_finite(celsius);
         self
     }
 
-    /// Set the energy ceiling per completed operation in joules.
+    /// Values `<= 0.0` or non-finite clear the bound to `None`.
     pub fn max_joules_per_op(mut self, joules: f64) -> Self {
         self.max_joules_per_op = positive_finite(joules);
         self
     }
 
-    /// Effective latency SLO ceiling, preferring `p99_ns` when stricter or `p95_ns` when set.
+    /// Returns `min(p95_ns, p99_ns)` when both are set, or whichever is present.
     pub fn latency_slo_ns(&self) -> Option<f64> {
         match (self.p95_ns, self.p99_ns) {
             (Some(a), Some(b)) => Some(a.min(b)),

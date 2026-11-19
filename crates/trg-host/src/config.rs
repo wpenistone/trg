@@ -12,7 +12,7 @@ use crate::shared::{DEFAULT_SENSOR_TTL, Host};
 
 type TraceCallback = Arc<dyn Fn(&DecisionTrace) + Send + Sync>;
 
-/// Ergonomic builder configuring startup probing, policy, peer coordination, flight recording, and persistence.
+/// Builder for [`Host`] startup probing, policy, peer mesh, flight recording, and calibration persistence.
 #[derive(Clone)]
 pub struct HostConfig {
     /// Start on instant topology-only [`HardwareProfile::current`] instead of blocking on probes.

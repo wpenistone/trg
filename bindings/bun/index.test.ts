@@ -23,7 +23,7 @@ describe("TRG Bun FFI", () => {
       expect(result).toBe(42);
       expect(wallNs).toBeGreaterThanOrEqual(0);
 
-      expect(typeof applyThreadQos(QosTier.Normal)).toBe("boolean");
+      expect(applyThreadQos(99 as QosTier)).toBe(false);
     } finally {
       host.close();
     }

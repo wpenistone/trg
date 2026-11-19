@@ -1,6 +1,6 @@
 [package]
 name = "trg"
-description = "Task & Resource Governor: continuous resource allocation, tail-latency CVaR SLOs, USL scaling, and log-space contextual routing"
+description = "Task and resource governor: KKT allocation, CVaR tail SLOs, USL thread sizing, and log-space routing"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
