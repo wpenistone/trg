@@ -62,6 +62,7 @@ pub struct GovernedHost {
     last_decide: Option<Instant>,
     last_started: BTreeMap<String, Instant>,
     baseline_unit_ns: BTreeMap<(String, String), f64>,
+    recent_unit_ns: BTreeMap<(String, String), f64>,
     default_unit_ns: BTreeMap<String, f64>,
     baseline_energy_uj: BTreeMap<String, f64>,
     baseline_tier_wall_ns: BTreeMap<String, f64>,
@@ -151,6 +152,7 @@ impl GovernedHost {
             last_decide: None,
             last_started: BTreeMap::new(),
             baseline_unit_ns: BTreeMap::new(),
+            recent_unit_ns: BTreeMap::new(),
             default_unit_ns: BTreeMap::new(),
             baseline_energy_uj: BTreeMap::new(),
             baseline_tier_wall_ns: BTreeMap::new(),
@@ -1244,6 +1246,10 @@ impl GovernedHost {
                     0.0
                 }
             };
+            self.recent_unit_ns
+                .entry(key.clone())
+                .and_modify(|cur| *cur = *cur * 0.7 + ns_per_unit * 0.3)
+                .or_insert(ns_per_unit);
             self.governor.report(Outcome::measured(actuator, unit_cost));
             if let Some(ref mut rec) = self.recorder {
                 rec.record_report(actuator, unit_cost, None);
@@ -1388,11 +1394,14 @@ impl GovernedHost {
                     || threads >= self.profile.performance_cores.max(1).div_ceil(2))
             {
                 let wall_u = delta.wall_ns / u;
-                let all_unobserved = self
-                    .routers
-                    .get(tier_router)
-                    .and_then(|r| r.variant(TIER_ALL_CORES))
-                    .is_none_or(|v| v.wall_mass() <= 0.30);
+                let (all_unobserved, p_mass) =
+                    self.routers.get(tier_router).map_or((true, 0.0), |r| {
+                        let all_unobs = r
+                            .variant(TIER_ALL_CORES)
+                            .is_none_or(|v| v.wall_mass() <= 0.30);
+                        let pm = r.variant(TIER_P_CORES).map_or(0.0, |v| v.wall_mass());
+                        (all_unobs, pm)
+                    });
                 let prior_wall = self
                     .routers
                     .get(tier_router)
@@ -1405,9 +1414,14 @@ impl GovernedHost {
                         .baseline_tier_wall_ns
                         .entry(tier_router.to_owned())
                         .or_insert_with(|| (wall_u / prior_wall).max(1e-6));
-                    // Keep warm p_cores anchored to 1.0 until all_cores has a real measurement.
-                    if tier_variant == TIER_P_CORES && all_unobserved && wall_u < *entry {
-                        *entry = wall_u.max(1e-6);
+                    // Adjust only during the initial cold->warm Call-2 transition, never ratcheting forever.
+                    if tier_variant == TIER_P_CORES
+                        && all_unobserved
+                        && p_mass < 2.0
+                        && wall_u < *entry
+                        && wall_u >= *entry * 0.35
+                    {
+                        *entry = (*entry * 0.5 + wall_u * 0.5).max(1e-6);
                     }
                     *entry
                 };
@@ -1433,8 +1447,13 @@ impl GovernedHost {
                             .baseline_tier_cpu
                             .entry(tier_router.to_owned())
                             .or_insert_with(|| (c_u / prior_cpu).max(1e-6));
-                        if tier_variant == TIER_P_CORES && all_unobserved && c_u < *entry {
-                            *entry = c_u.max(1e-6);
+                        if tier_variant == TIER_P_CORES
+                            && all_unobserved
+                            && p_mass < 2.0
+                            && c_u < *entry
+                            && c_u >= *entry * 0.35
+                        {
+                            *entry = (*entry * 0.5 + c_u * 0.5).max(1e-6);
                         }
                         *entry
                     };
@@ -1548,11 +1567,18 @@ impl GovernedHost {
         let key = (task.actuator.clone(), op_name.to_owned());
         let usl = self.usl_models.get(&key);
         let eff_cap = usl.map_or(hw_cap, |m| hw_cap.min(m.optimal_threads(hw_cap)));
-        let unit_ns = self
-            .baseline_unit_ns
-            .get(&key)
-            .copied()
-            .or_else(|| self.default_unit_ns.get(&task.actuator).copied());
+        let unit_ns = match (
+            self.recent_unit_ns.get(&key).copied(),
+            self.baseline_unit_ns
+                .get(&key)
+                .copied()
+                .or_else(|| self.default_unit_ns.get(&task.actuator).copied()),
+        ) {
+            (Some(rec), Some(base)) => Some(rec.max(base)),
+            (Some(rec), None) => Some(rec),
+            (None, Some(base)) => Some(base),
+            (None, None) => None,
+        };
         let threads = match (unit_ns, usl) {
             (Some(u_ns), Some(model)) if u_ns > 0.0 => {
                 let est_work_ns = (task.units.max(1) as f64) * u_ns;
