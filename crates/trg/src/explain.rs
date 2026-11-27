@@ -368,11 +368,10 @@ fn read_price(rest: &mut &str) -> Option<(String, Quantity)> {
     } else if let Some(tail) = rest.strip_prefix("measured/") {
         *rest = tail;
         Quantity::measured(read_number(rest)?)
-    } else if let Some(tail) = rest.strip_prefix("derived/") {
+    } else {
+        let tail = rest.strip_prefix("derived/")?;
         *rest = tail;
         Quantity::derived(read_number(rest)?)
-    } else {
-        return None;
     };
     Some((resource, quantity))
 }

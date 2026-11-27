@@ -13,7 +13,7 @@ use trg::{
 
 use crate::control::{ControlState, FocusGuard, Pacer, Reclaimable, YieldToken};
 use crate::dispatch::{DecisionTrace, PathEntry, RunContext, Task};
-use crate::hardware::HardwareProfile;
+use crate::hardware::{HardwareProfile, WorkClass};
 use crate::peer::PeerMesh;
 use crate::process::{EnergyScope, ProcessDelta, ProcessSnap, live_clock_ratio};
 use crate::qos::{PriorityClass, QosGuard};
@@ -64,9 +64,12 @@ pub struct GovernedHost {
     baseline_unit_ns: BTreeMap<(String, String), f64>,
     default_unit_ns: BTreeMap<String, f64>,
     baseline_energy_uj: BTreeMap<String, f64>,
+    baseline_tier_wall_ns: BTreeMap<String, f64>,
+    baseline_tier_cpu: BTreeMap<String, f64>,
     usl_models: BTreeMap<(String, String), UslModel>,
     routers: BTreeMap<String, Router>,
     active_spans: usize,
+    active_by_actuator: BTreeMap<String, usize>,
     span_seq: u64,
     control: Arc<ControlState>,
     reclaimables: Vec<Arc<dyn Reclaimable>>,
@@ -150,9 +153,12 @@ impl GovernedHost {
             baseline_unit_ns: BTreeMap::new(),
             default_unit_ns: BTreeMap::new(),
             baseline_energy_uj: BTreeMap::new(),
+            baseline_tier_wall_ns: BTreeMap::new(),
+            baseline_tier_cpu: BTreeMap::new(),
             usl_models: BTreeMap::new(),
             routers: BTreeMap::new(),
             active_spans: 0,
+            active_by_actuator: BTreeMap::new(),
             span_seq: 0,
             control: ControlState::with_peer(peer),
             reclaimables: Vec::new(),
@@ -564,7 +570,12 @@ impl GovernedHost {
 
     /// Export hardware profile, learned I/O bandwidth, op/energy baselines, USL models, and routers.
     pub fn export_calibration(&self) -> String {
-        let mut out = format!("{}\n", self.profile.to_snapshot());
+        let hw = if std::ptr::eq(self.profile, HardwareProfile::fast()) {
+            HardwareProfile::current()
+        } else {
+            self.profile
+        };
+        let mut out = format!("{}\n", hw.to_snapshot());
         if let Some(bw) = self.sensors.learned_io_bytes_per_ns() {
             out.push_str(&format!("io_bytes_per_ns {bw}\n"));
         }
@@ -580,6 +591,12 @@ impl GovernedHost {
         }
         for (op, uj) in &self.baseline_energy_uj {
             out.push_str(&format!("energy_uj {} {uj}\n", encode_cal_token(op)));
+        }
+        for (op, ns) in &self.baseline_tier_wall_ns {
+            out.push_str(&format!("tier_wall_ns {} {ns}\n", encode_cal_token(op)));
+        }
+        for (op, cpu) in &self.baseline_tier_cpu {
+            out.push_str(&format!("tier_cpu {} {cpu}\n", encode_cal_token(op)));
         }
         for ((act, op), model) in &self.usl_models {
             out.push_str(&format!(
@@ -642,6 +659,22 @@ impl GovernedHost {
                         self.baseline_energy_uj.insert(decode_cal_token(op), v);
                     }
                 }
+                ["tier_wall_ns", op, ns] => {
+                    if let Ok(v) = ns.parse::<f64>()
+                        && v.is_finite()
+                        && v > 0.0
+                    {
+                        self.baseline_tier_wall_ns.insert(decode_cal_token(op), v);
+                    }
+                }
+                ["tier_cpu", op, cpu] => {
+                    if let Ok(v) = cpu.parse::<f64>()
+                        && v.is_finite()
+                        && v > 0.0
+                    {
+                        self.baseline_tier_cpu.insert(decode_cal_token(op), v);
+                    }
+                }
                 ["usl", act, op, alpha, beta] => {
                     if let (Ok(a), Ok(b)) = (alpha.parse::<f64>(), beta.parse::<f64>()) {
                         self.usl_models.insert(
@@ -686,25 +719,114 @@ impl GovernedHost {
     ) -> PriorityClass {
         let router_id = qos_router_name(op);
         let has_e_cores = self.profile.efficiency_cores > 0;
+        let e_speed = self.profile.effective_e_speed();
         let static_share = self.static_power_share();
         let router = self
             .routers
             .entry(router_id)
-            .or_insert_with(|| seed_qos_router(is_interactive, has_e_cores, static_share));
+            .or_insert_with(|| seed_qos_router(is_interactive, has_e_cores, e_speed, static_share));
 
         let mut qos_policy = self.policy;
         if is_interactive && qos_policy.preset == PolicyPreset::Balanced {
             qos_policy = qos_policy.urgency_weight(qos_policy.urgency_weight.max(1.0));
         }
 
-        router
+        let chosen = router
             .choose_with_policy(decision, observations, claim, &qos_policy, None)
             .and_then(|c| PriorityClass::parse(&c.chosen))
             .unwrap_or(if is_interactive {
                 PriorityClass::Interactive
             } else {
                 PriorityClass::Efficient
-            })
+            });
+        // Never demote interactive threads onto EcoQoS E-cores under an Interactive policy.
+        if is_interactive
+            && self.policy.preset == PolicyPreset::Interactive
+            && matches!(chosen, PriorityClass::Efficient | PriorityClass::Idle)
+        {
+            PriorityClass::Interactive
+        } else {
+            chosen
+        }
+    }
+
+    /// Dynamically choose `"p_cores"` vs `"all_cores"` for an elastic parallel op from measured latency, cycles, and SLO.
+    pub fn choose_tier(
+        &mut self,
+        op: &str,
+        units: usize,
+        slo_ns: Option<f64>,
+        decision: &Decision,
+        observations: &[Observation],
+    ) -> (String, bool) {
+        let router_id = tier_router_name(op);
+        let static_share = self.static_power_share();
+        let profile = self.profile;
+        self.routers
+            .entry(router_id.clone())
+            .or_insert_with(|| seed_tier_router(profile, static_share));
+
+        // Compute SLO miss against p_cores' own observed wall time to prevent mixed-meter oscillation.
+        let p_cores_miss = slo_ns
+            .filter(|&b| b.is_finite() && b > 0.0)
+            .and_then(|budget_ns| {
+                let base_unit_wall = self.baseline_tier_wall_ns.get(&router_id).copied()?;
+                let p_rel = self
+                    .routers
+                    .get(&router_id)?
+                    .variant(TIER_P_CORES)?
+                    .wall_center()?;
+                let est_p_wall_ns = p_rel * base_unit_wall * (units.max(1) as f64);
+                Some(((est_p_wall_ns - budget_ns) / budget_ns).max(0.0))
+            });
+
+        let base_urg = match self.policy.preset {
+            PolicyPreset::Interactive => 0.50,
+            PolicyPreset::Balanced => 0.35,
+            PolicyPreset::Batch => 0.60,
+            PolicyPreset::Efficiency => 0.15,
+            PolicyPreset::Background => 0.10,
+        };
+        let tier_urg = match p_cores_miss {
+            Some(miss) if miss > 0.0 => {
+                let scale = match self.policy.preset {
+                    PolicyPreset::Efficiency | PolicyPreset::Background => {
+                        self.policy.urgency_weight * 0.4
+                    }
+                    _ => self.policy.urgency_weight,
+                };
+                base_urg + scale * (0.5 + 2.0 * miss)
+            }
+            _ => base_urg,
+        };
+
+        let mut tier_decision = decision.clone();
+        tier_decision.focus_debt = None;
+        ensure_price_floor(&mut tier_decision, Resource::CPU, 0.85);
+        ensure_price_floor(&mut tier_decision, Resource::POWER, 0.25);
+
+        let tier_policy = self.policy.urgency_weight(1.0);
+        let tier_claim = Claim::named(router_id.clone()).deadline(Quantity::derived(tier_urg));
+
+        let choice = self.routers.get_mut(&router_id).and_then(|r| {
+            r.choose_with_policy(
+                &tier_decision,
+                observations,
+                &tier_claim,
+                &tier_policy,
+                None,
+            )
+        });
+        if let Some(ref c) = choice
+            && c.switched
+            && let Some(ref mut rec) = self.recorder
+        {
+            rec.record_route_switch(&router_id, &c.chosen);
+        }
+        match choice {
+            Some(c) => (c.chosen, c.switched),
+            None => (TIER_P_CORES.to_owned(), false),
+        }
     }
 
     /// Start an instrumented work span for `actuator` executing `op` on `threads`.
@@ -714,7 +836,7 @@ impl GovernedHost {
         op: impl Into<String>,
         threads: usize,
     ) -> WorkSpan<'_> {
-        self.begin_work_scoped(actuator.into(), None, op.into(), threads, None)
+        self.begin_work_scoped(actuator.into(), None, op.into(), threads, None, None)
     }
 
     fn begin_work_scoped(
@@ -724,9 +846,10 @@ impl GovernedHost {
         op: String,
         threads: usize,
         qos_feedback: Option<(String, PriorityClass)>,
+        tier_feedback: Option<(String, String)>,
     ) -> WorkSpan<'_> {
         let snap = self.sensors.capture_process();
-        let ticket = self.begin_span(&op, snap.wall);
+        let ticket = self.begin_span(&actuator, &op, snap.wall);
         let threads = threads.max(1);
         self.control.add_thread_demand(threads);
         WorkSpan {
@@ -736,6 +859,7 @@ impl GovernedHost {
             op,
             threads,
             qos_feedback,
+            tier_feedback,
             ticket,
             start: snap,
             finished: false,
@@ -762,6 +886,9 @@ impl GovernedHost {
             .qos
             .is_none()
             .then(|| (qos_router_name(&task.op), ctx.qos));
+        let tier_fb = (task.work_class == WorkClass::Elastic
+            && matches!(ctx.variant.as_str(), TIER_P_CORES | TIER_ALL_CORES))
+        .then(|| (tier_router_name(&task.op), ctx.variant.clone()));
         let _qos = QosGuard::enter(ctx.qos);
         let span = self.begin_work_scoped(
             task.actuator.clone(),
@@ -769,6 +896,7 @@ impl GovernedHost {
             task.op.clone(),
             ctx.threads,
             qos_fb,
+            tier_fb,
         );
         let out = f(&ctx);
         span.finish(task.units.max(1));
@@ -803,18 +931,23 @@ impl GovernedHost {
             ctx.variant.clone(),
             ctx.threads,
             qos_fb,
+            None,
         );
         let out = (paths[idx].1)(&ctx);
         span.finish(task.units.max(1));
         out
     }
 
-    pub(crate) fn begin_span(&mut self, op: &str, wall: Instant) -> SpanTicket {
+    pub(crate) fn begin_span(&mut self, actuator: &str, op: &str, wall: Instant) -> SpanTicket {
         let interval_ns = self
             .last_started
             .insert(op.to_owned(), wall)
             .map(|prev| wall.saturating_duration_since(prev).as_nanos() as f64);
         self.active_spans = self.active_spans.saturating_add(1);
+        *self
+            .active_by_actuator
+            .entry(actuator.to_owned())
+            .or_insert(0) += 1;
         self.span_seq = self.span_seq.wrapping_add(1);
         SpanTicket {
             interval_ns,
@@ -823,13 +956,41 @@ impl GovernedHost {
         }
     }
 
-    pub(crate) fn cancel_span(&mut self) {
+    pub(crate) fn cancel_span(&mut self, actuator: &str) {
         self.active_spans = self.active_spans.saturating_sub(1);
+        if let Some(cnt) = self.active_by_actuator.get_mut(actuator) {
+            *cnt = cnt.saturating_sub(1);
+        }
     }
 
-    pub(crate) fn end_span_isolated(&mut self, ticket: SpanTicket) -> bool {
+    pub(crate) fn end_span_isolated(&mut self, actuator: &str, ticket: SpanTicket) -> bool {
         self.active_spans = self.active_spans.saturating_sub(1);
+        if let Some(cnt) = self.active_by_actuator.get_mut(actuator) {
+            *cnt = cnt.saturating_sub(1);
+        }
         ticket.start_active == 1 && self.span_seq == ticket.start_seq
+    }
+
+    fn focus_for_task(&self, task: &Task) -> Option<Focus> {
+        if task.is_interactive {
+            Some(Focus::on(&task.actuator, Quantity::derived(100.0)))
+        } else if self.control.token().should_yield() {
+            Some(Focus::outside(Quantity::derived(100.0)))
+        } else {
+            None
+        }
+    }
+
+    fn idle_actuator_caps(&self, target_actuator: &str) -> Vec<Cap> {
+        self.governor
+            .actuators()
+            .iter()
+            .filter(|a| {
+                a.id != target_actuator
+                    && self.active_by_actuator.get(&a.id).copied().unwrap_or(0) == 0
+            })
+            .map(|a| Cap::new("idle", a.id.clone(), 0.0))
+            .collect()
     }
 
     pub(crate) fn prepare_run_from(
@@ -840,9 +1001,33 @@ impl GovernedHost {
     ) -> (RunContext, Option<IncidentDump>, DecisionTrace) {
         self.ensure_default_actuator(&task.actuator);
         let claim = self.effective_claim(task);
-        let observations = self.observe_and_track(sys, extra);
-        let (decision, dump) =
-            self.decide_with_observations(&observations, std::slice::from_ref(&claim), &[], None);
+        let mut observations = self.observe_and_track(sys, extra);
+        let class_cap = self.profile.thread_cap_for(task.work_class) as f64;
+        for obs in &mut observations {
+            if obs.resource == Resource::CPU {
+                obs.capacity = Some(obs.capacity.map_or(class_cap, |c| c.max(class_cap)));
+            }
+        }
+        let idle_caps = self.idle_actuator_caps(&task.actuator);
+        let saved_idle: Vec<(String, Option<f64>)> = idle_caps
+            .iter()
+            .map(|c| {
+                (
+                    c.actuator.clone(),
+                    self.governor.remembered_effort(&c.actuator),
+                )
+            })
+            .collect();
+        let focus = self.focus_for_task(task);
+        let (decision, dump) = self.decide_with_observations(
+            &observations,
+            std::slice::from_ref(&claim),
+            &idle_caps,
+            focus.as_ref(),
+        );
+        for (id, prev) in saved_idle {
+            self.governor.restore_effort(&id, prev);
+        }
         let qos = task.qos.unwrap_or_else(|| {
             self.choose_qos(
                 &task.op,
@@ -852,26 +1037,60 @@ impl GovernedHost {
                 &claim,
             )
         });
-        let (effort, threads, thread_cap) =
-            self.resolve_effort_and_threads(&decision, task, &task.op);
+        let (mut variant, switched, tier_cap) = if task.work_class == WorkClass::Elastic
+            && self.profile.logical_cores > self.profile.performance_cores
+        {
+            let slo_ns = task
+                .slo
+                .map(|d| d.as_nanos() as f64)
+                .or_else(|| self.policy.budget.latency_slo_ns());
+            let (tier_id, tier_switched) =
+                self.choose_tier(&task.op, task.units, slo_ns, &decision, &observations);
+            let cap = if tier_id == TIER_ALL_CORES {
+                self.profile.logical_cores.max(1)
+            } else {
+                self.profile.performance_cores.max(1)
+            };
+            (tier_id, tier_switched, cap)
+        } else {
+            (
+                task.op.clone(),
+                false,
+                self.profile.thread_cap_for(task.work_class),
+            )
+        };
+        let (effort, mut threads, thread_cap) =
+            self.resolve_effort_and_threads_with_cap(&decision, task, &task.op, tier_cap);
+        if variant == TIER_ALL_CORES {
+            let np = self.profile.performance_cores.max(1);
+            if self.profile.efficiency_cores > 0 {
+                let min_useful = np.saturating_add(self.profile.barrier_e_core_breakeven());
+                if threads > np && threads < tier_cap && threads < min_useful {
+                    threads = np;
+                }
+            }
+            if threads <= np {
+                variant = TIER_P_CORES.to_owned();
+            }
+        }
         let reasons = decision.reasons(&task.actuator);
         let trace = DecisionTrace {
             actuator: task.actuator.clone(),
             op: task.op.clone(),
-            variant: task.op.clone(),
+            variant: variant.clone(),
             effort,
             threads,
             thread_cap,
             qos,
-            switched: false,
+            switched,
             reasons: reasons.clone(),
         };
         let ctx = RunContext {
-            variant: task.op.clone(),
+            variant,
             effort,
             threads,
             units: task.units,
-            switched: false,
+            switched,
             qos,
             reasons,
             decision,
@@ -892,9 +1111,33 @@ impl GovernedHost {
             router.ensure_variant(Variant::new(*name).switch_cost(task.switch_cost));
         }
         let claim = self.effective_claim(task);
-        let observations = self.observe_and_track(sys, extra);
-        let (decision, dump) =
-            self.decide_with_observations(&observations, std::slice::from_ref(&claim), &[], None);
+        let mut observations = self.observe_and_track(sys, extra);
+        let class_cap = self.profile.thread_cap_for(task.work_class) as f64;
+        for obs in &mut observations {
+            if obs.resource == Resource::CPU {
+                obs.capacity = Some(obs.capacity.map_or(class_cap, |c| c.max(class_cap)));
+            }
+        }
+        let idle_caps = self.idle_actuator_caps(&task.actuator);
+        let saved_idle: Vec<(String, Option<f64>)> = idle_caps
+            .iter()
+            .map(|c| {
+                (
+                    c.actuator.clone(),
+                    self.governor.remembered_effort(&c.actuator),
+                )
+            })
+            .collect();
+        let focus = self.focus_for_task(task);
+        let (decision, dump) = self.decide_with_observations(
+            &observations,
+            std::slice::from_ref(&claim),
+            &idle_caps,
+            focus.as_ref(),
+        );
+        for (id, prev) in saved_idle {
+            self.governor.restore_effort(&id, prev);
+        }
         let policy = self.policy;
         let choice = self.routers.get_mut(&task.op).and_then(|r| {
             r.choose_with_policy(
@@ -958,6 +1201,7 @@ impl GovernedHost {
         actuator: &str,
         router_name: Option<&str>,
         qos_feedback: Option<(&str, PriorityClass)>,
+        tier_feedback: Option<(&str, &str)>,
         op: &str,
         threads: usize,
         interval_ns: Option<f64>,
@@ -974,7 +1218,8 @@ impl GovernedHost {
         let mut op_base_unit_ns: Option<f64> = None;
         if completed_units > 0 && delta.wall_ns.is_finite() && delta.wall_ns > 0.0 {
             let stall = self.sensors.cpu_stall().unwrap_or(0.0).max(0.0);
-            let serial_work_ns = serial_work_ns(threads, delta, stall, isolated);
+            let serial_work_ns =
+                serial_work_ns(threads, delta, stall, isolated, self.profile.clock_hz);
             let clock_scale = live_clock_ratio(self.profile.clock_hz).unwrap_or(1.0);
             let ns_per_unit = (serial_work_ns * clock_scale) / (completed_units as f64);
             let key = (actuator.to_owned(), op.to_owned());
@@ -1004,8 +1249,13 @@ impl GovernedHost {
                 rec.record_report(actuator, unit_cost, None);
             }
 
+            // Skip parallel USL updates under heavy external stall so contention does not
+            // masquerade as intrinsic algorithmic coherency (beta).
             let throughput = (completed_units as f64) / (delta.wall_ns * 1e-9);
-            if throughput.is_finite() && throughput > 0.0 {
+            if (threads <= 1 || (isolated && stall < 0.5))
+                && throughput.is_finite()
+                && throughput > 0.0
+            {
                 self.usl_models
                     .entry(key)
                     .or_default()
@@ -1097,7 +1347,7 @@ impl GovernedHost {
                 }
             } else {
                 for (name, router) in &mut self.routers {
-                    if !name.starts_with("__qos::") {
+                    if !name.starts_with("__qos::") && !name.starts_with("__tier::") {
                         router.observe_for_size(op, u, delta.wall_ns, &total_loads, fault_penalty);
                     }
                 }
@@ -1131,6 +1381,66 @@ impl GovernedHost {
                         &qos_loads,
                         fault_penalty,
                     );
+                }
+            }
+            if let Some((tier_router, tier_variant)) = tier_feedback
+                && (tier_variant != TIER_P_CORES
+                    || threads >= self.profile.performance_cores.max(1).div_ceil(2))
+            {
+                let wall_u = delta.wall_ns / u;
+                let prior_wall = self
+                    .routers
+                    .get(tier_router)
+                    .and_then(|r| r.variant(tier_variant))
+                    .and_then(|v| v.wall_center())
+                    .filter(|&w| w.is_finite() && w > 0.0)
+                    .unwrap_or(1.0);
+                let base_wall = *self
+                    .baseline_tier_wall_ns
+                    .entry(tier_router.to_owned())
+                    .or_insert_with(|| (wall_u / prior_wall).max(1e-6));
+                let wall_rel = (wall_u / base_wall).clamp(0.05, 100.0);
+
+                let mut tier_loads: Vec<(&str, f64)> = Vec::with_capacity(2);
+                // Prefer hardware cycle counter when isolated (sub-us precision vs 15.6ms OS ticks).
+                let cpu_u = delta
+                    .cycles
+                    .filter(|&c| c > 0 && isolated)
+                    .map(|c| c as f64 / u)
+                    .or_else(|| cpu_sample.filter(|&c| c > 0).map(|c| c as f64 / u));
+                if let Some(c_u) = cpu_u {
+                    let prior_cpu = self
+                        .routers
+                        .get(tier_router)
+                        .and_then(|r| r.variant(tier_variant))
+                        .and_then(|v| v.load_center(Resource::CPU))
+                        .filter(|&c| c.is_finite() && c > 0.0)
+                        .unwrap_or(1.0);
+                    let base_cpu = *self
+                        .baseline_tier_cpu
+                        .entry(tier_router.to_owned())
+                        .or_insert_with(|| (c_u / prior_cpu).max(1e-6));
+                    tier_loads.push((Resource::CPU, (c_u / base_cpu).clamp(0.05, 100.0)));
+                }
+                if let Some(e_uj) = energy_total_uj {
+                    let e_u = e_uj / u;
+                    let prior_e = self
+                        .routers
+                        .get(tier_router)
+                        .and_then(|r| r.variant(tier_variant))
+                        .and_then(|v| v.load_center(Resource::POWER))
+                        .filter(|&p| p.is_finite() && p > 0.0)
+                        .unwrap_or(1.0);
+                    let base_e = *self
+                        .baseline_energy_uj
+                        .entry(tier_router.to_owned())
+                        .or_insert_with(|| (e_u / prior_e).max(1e-6));
+                    if base_e > 0.0 {
+                        tier_loads.push((Resource::POWER, (e_u / base_e).clamp(0.05, 100.0)));
+                    }
+                }
+                if let Some(router) = self.routers.get_mut(tier_router) {
+                    router.observe_with_faults(tier_variant, wall_rel, &tier_loads, fault_penalty);
                 }
             }
         }
@@ -1203,6 +1513,17 @@ impl GovernedHost {
         op_name: &str,
     ) -> (f64, usize, usize) {
         let hw_cap = self.profile.thread_cap_for(task.work_class);
+        self.resolve_effort_and_threads_with_cap(decision, task, op_name, hw_cap)
+    }
+
+    fn resolve_effort_and_threads_with_cap(
+        &self,
+        decision: &Decision,
+        task: &Task,
+        op_name: &str,
+        hw_cap: usize,
+    ) -> (f64, usize, usize) {
+        let hw_cap = hw_cap.max(1);
         let Some(rel) = decision.release_of(&task.actuator) else {
             return (1.0, 1, hw_cap);
         };
@@ -1242,6 +1563,7 @@ pub struct WorkSpan<'a> {
     op: String,
     threads: usize,
     qos_feedback: Option<(String, PriorityClass)>,
+    tier_feedback: Option<(String, String)>,
     ticket: SpanTicket,
     start: ProcessSnap,
     finished: bool,
@@ -1252,7 +1574,7 @@ impl Drop for WorkSpan<'_> {
     fn drop(&mut self) {
         if !self.finished {
             self.host.control.sub_thread_demand(self.threads);
-            self.host.cancel_span();
+            self.host.cancel_span(&self.actuator);
         }
     }
 }
@@ -1314,12 +1636,17 @@ impl<'a> WorkSpan<'a> {
         let end = self.host.sensors.capture_process();
         self.host.sensors.record_process_snap(&end);
         let delta = self.start.delta(&end);
-        let isolated = self.host.end_span_isolated(self.ticket);
+        let isolated = self.host.end_span_isolated(&self.actuator, self.ticket);
         let qos_fb = self.qos_feedback.as_ref().map(|(r, c)| (r.as_str(), *c));
+        let tier_fb = self
+            .tier_feedback
+            .as_ref()
+            .map(|(r, v)| (r.as_str(), v.as_str()));
         self.host.finish_delta(
             &self.actuator,
             self.router.as_deref(),
             qos_fb,
+            tier_fb,
             &self.op,
             self.threads,
             self.ticket.interval_ns,
@@ -1380,7 +1707,13 @@ pub(crate) fn trim_reclaimables_to_limit(
     reclaimed
 }
 
-fn serial_work_ns(threads: usize, delta: &ProcessDelta, stall: f64, isolated: bool) -> f64 {
+fn serial_work_ns(
+    threads: usize,
+    delta: &ProcessDelta,
+    stall: f64,
+    isolated: bool,
+    clock_hz: f64,
+) -> f64 {
     if threads <= 1 {
         if let Some(t_ns) = delta.thread_cpu_ns.filter(|&n| n > 0) {
             return t_ns as f64;
@@ -1389,6 +1722,17 @@ fn serial_work_ns(threads: usize, delta: &ProcessDelta, stall: f64, isolated: bo
             return c_ns as f64;
         }
         return delta.wall_ns / (1.0 + stall);
+    }
+    if isolated && let Some(c_ns) = delta.cpu_ns.filter(|&n| n >= 32_000_000) {
+        return c_ns as f64;
+    }
+    if isolated
+        && delta.wall_ns >= 500_000.0
+        && clock_hz.is_finite()
+        && clock_hz > 0.0
+        && let Some(c) = delta.cycles.filter(|&c| c > 0)
+    {
+        return (c as f64 / clock_hz) * 1e9;
     }
     if isolated && let Some(c_ns) = delta.cpu_ns.filter(|&n| n > 0) {
         return c_ns as f64;
@@ -1428,13 +1772,76 @@ fn decode_cal_token(s: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| s.to_owned())
 }
 
+pub(crate) const TIER_P_CORES: &str = "p_cores";
+pub(crate) const TIER_ALL_CORES: &str = "all_cores";
+
 pub(crate) fn qos_router_name(op: &str) -> String {
     format!("__qos::{op}")
 }
 
-fn seed_qos_router(is_interactive: bool, has_e_cores: bool, static_share: f64) -> Router {
+pub(crate) fn tier_router_name(op: &str) -> String {
+    format!("__tier::{op}")
+}
+
+fn ensure_price_floor(decision: &mut Decision, resource: &str, floor: f64) {
+    let posted = decision
+        .prices
+        .get(resource)
+        .and_then(|q| q.get())
+        .unwrap_or(0.0)
+        .max(0.0);
+    let dual = decision
+        .shadow_prices
+        .get(resource)
+        .copied()
+        .unwrap_or(0.0)
+        .max(0.0);
+    if posted + dual < floor {
+        decision.prices.insert(
+            resource.to_owned(),
+            Quantity::derived((floor - dual).max(0.0)),
+        );
+    }
+}
+
+fn seed_tier_router(profile: &HardwareProfile, static_share: f64) -> Router {
+    let n_p = profile.performance_cores.max(1) as f64;
+    let n_e = profile.efficiency_cores as f64;
+    let n_all = profile.logical_cores.max(1) as f64;
+    let smt = profile.logical_cores.saturating_sub(profile.physical_cores) as f64;
+    let r = profile.effective_e_speed();
+    // Derive throughput, cycle, and Race-to-Sleep energy priors from measured silicon physics.
+    let throughput_ratio = ((n_p + n_e * r + smt * 0.25) / n_p).max(1.05);
+    let all_wall = (1.0 / (throughput_ratio * 0.80)).clamp(0.40, 1.05);
+    let all_cpu = ((n_all / n_p) * all_wall * 0.70).clamp(1.05, 3.0);
+    let all_dyn_energy = (1.0 + (n_e / n_p) * r.powf(1.5) + (smt / n_p) * 0.15) * all_wall;
+    let s = static_share.clamp(0.0, 0.85);
+    let all_energy = (s * all_wall + (1.0 - s) * all_dyn_energy).clamp(0.50, 2.50);
+
+    Router::new([
+        Variant::new(TIER_P_CORES)
+            .switch_cost(0.10)
+            .seed_wall(1.0)
+            .seed_load(Resource::CPU, 1.0)
+            .seed_load(Resource::POWER, 1.0),
+        Variant::new(TIER_ALL_CORES)
+            .switch_cost(0.10)
+            .seed_wall(all_wall)
+            .seed_load(Resource::CPU, all_cpu)
+            .seed_load(Resource::POWER, all_energy),
+    ])
+    .exploration_beta(0.30)
+}
+
+fn seed_qos_router(
+    is_interactive: bool,
+    has_e_cores: bool,
+    e_speed: f64,
+    static_share: f64,
+) -> Router {
     let (eff_wall, eff_dyn_power) = if has_e_cores {
-        (1.45, 0.55)
+        let r = e_speed.clamp(0.15, 1.0);
+        ((1.0 / r).clamp(1.1, 4.0), r.powf(1.5).clamp(0.25, 0.85))
     } else {
         (1.15, 0.85)
     };

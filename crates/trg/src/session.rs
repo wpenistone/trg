@@ -62,6 +62,23 @@ impl Governor {
         &self.actuators
     }
 
+    /// Last remembered effort for `id`, or `None` if not yet decided.
+    pub fn remembered_effort(&self, id: &str) -> Option<f64> {
+        self.last_effort.get(id).copied()
+    }
+
+    /// Restore or clear the remembered effort for `id` (used to keep idle caps from erasing warm history).
+    pub fn restore_effort(&mut self, id: &str, effort: Option<f64>) {
+        match effort {
+            Some(v) if v.is_finite() && v >= 0.0 => {
+                self.last_effort.insert(id.to_owned(), v);
+            }
+            _ => {
+                self.last_effort.remove(id);
+            }
+        }
+    }
+
     /// Propose effort, then remember that effort, the observed pressure, and
     /// each claim's asserted future saving.
     ///
@@ -148,10 +165,24 @@ impl Governor {
         let (priced, pressure_spread, updated) =
             fold_present(&self.pressure, observations, dt_scale);
         let decision = self.evaluate(&priced, &pressure_spread, claims, caps, focus, dt_scale);
-        // Keep transient focus cuts out of remembered `last_effort` so slow-churn actuators stay clean.
+        // Keep transient focus cuts out of remembered `last_effort` for non-focused actuators;
+        // the focused actuator itself keeps its actual issued effort so it can ramp cleanly.
         let remembered = if decision.focus_debt.is_some() {
-            self.evaluate(&priced, &pressure_spread, claims, caps, None, dt_scale)
-                .efforts
+            let shadow = self
+                .evaluate(&priced, &pressure_spread, claims, caps, None, dt_scale)
+                .efforts;
+            let focused_id = focus.and_then(|f| f.actuator.as_deref());
+            shadow
+                .into_iter()
+                .map(|(id, sh)| {
+                    if focused_id == Some(id.as_str()) {
+                        let actual = decision.effort_of(&id).unwrap_or(sh);
+                        (id, actual)
+                    } else {
+                        (id, sh)
+                    }
+                })
+                .collect()
         } else {
             decision.efforts.clone()
         };

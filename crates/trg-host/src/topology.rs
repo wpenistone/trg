@@ -226,6 +226,55 @@ pub(crate) fn physical_perf_cpus() -> Option<Vec<usize>> {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn sample_perf_and_eff_cpus() -> Option<(usize, usize)> {
+    let groups = linux_core_groups();
+    let mut best_p: Option<(u64, usize)> = None;
+    let mut best_e: Option<(u64, usize)> = None;
+    for (cpus, cap) in groups.values() {
+        let Some(&cpu) = cpus.first() else {
+            continue;
+        };
+        let Some(c) = *cap else {
+            continue;
+        };
+        if best_p.is_none_or(|(bc, _)| c > bc) {
+            best_p = Some((c, cpu));
+        }
+        if best_e.is_none_or(|(bc, _)| c < bc) {
+            best_e = Some((c, cpu));
+        }
+    }
+    match (best_p, best_e) {
+        (Some((pc, pcpu)), Some((ec, ecpu))) if pc > ec && pcpu != ecpu => Some((pcpu, ecpu)),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn sample_perf_and_eff_cpus() -> Option<(usize, usize)> {
+    let cores = windows_core_records()?;
+    let max_cls = cores.iter().map(|&(c, _)| c).max()?;
+    let min_cls = cores.iter().map(|&(c, _)| c).min()?;
+    if max_cls <= min_cls {
+        return None;
+    }
+    let pcpu = cores
+        .iter()
+        .find(|&&(c, _)| c == max_cls)
+        .map(|&(_, id)| id)?;
+    let ecpu = cores
+        .iter()
+        .find(|&&(c, _)| c == min_cls)
+        .map(|&(_, id)| id)?;
+    (pcpu != ecpu).then_some((pcpu, ecpu))
+}
+
+#[cfg(all(not(target_os = "linux"), not(windows)))]
+pub(crate) fn sample_perf_and_eff_cpus() -> Option<(usize, usize)> {
+    None
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn cgroup_memory_limit() -> Option<usize> {
     let mut limit: Option<u64> = None;
     let mut check_file = |path: std::path::PathBuf| {

@@ -9,6 +9,7 @@ use crate::hardware::HardwareProfile;
 use crate::peer::PeerMesh;
 use crate::sensors::SensorSource;
 use crate::shared::{DEFAULT_SENSOR_TTL, Host};
+use crate::topology::Topology;
 
 type TraceCallback = Arc<dyn Fn(&DecisionTrace) + Send + Sync>;
 
@@ -168,7 +169,14 @@ impl HostConfig {
             && let Ok(text) = std::fs::read_to_string(path)
         {
             if let Some(hw) = HardwareProfile::from_snapshot(&text) {
-                let _ = HardwareProfile::install(hw);
+                let live = Topology::detect();
+                if hw.logical_cores == live.logical_cores
+                    && hw.physical_cores == live.physical_cores
+                    && hw.performance_cores == live.performance_cores
+                    && hw.efficiency_cores == live.efficiency_cores
+                {
+                    let _ = HardwareProfile::install(hw);
+                }
             }
             loaded_text = Some(text);
         }

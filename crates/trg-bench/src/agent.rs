@@ -55,6 +55,8 @@ pub struct HostIdentity {
     pub performance_cores: usize,
     #[serde(default)]
     pub efficiency_cores: usize,
+    #[serde(default)]
+    pub e_core_speed_ratio: f64,
     pub llc_bytes: usize,
     #[serde(default)]
     pub clock_hz: f64,
@@ -86,6 +88,7 @@ impl HostIdentity {
             physical_cores: hw.physical_cores,
             performance_cores: hw.performance_cores,
             efficiency_cores: hw.efficiency_cores,
+            e_core_speed_ratio: hw.effective_e_speed(),
             llc_bytes: hw.llc_bytes,
             clock_hz: hw.clock_hz,
             ac_power: sys.ac_power,

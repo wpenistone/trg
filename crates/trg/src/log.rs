@@ -810,10 +810,9 @@ fn read_field(rest: &mut &str) -> Option<Field> {
 fn read_join(rest: &mut &str) -> Option<Join> {
     let (join, tail) = if let Some(tail) = rest.strip_prefix("all") {
         (Join::All, tail)
-    } else if let Some(tail) = rest.strip_prefix("any") {
-        (Join::Any, tail)
     } else {
-        return None;
+        let tail = rest.strip_prefix("any")?;
+        (Join::Any, tail)
     };
     if at_boundary(tail) {
         *rest = tail;

@@ -17,14 +17,14 @@ use crate::background::{
 };
 use crate::control::{ControlState, FocusGuard, Pacer, Reclaimable, YieldToken};
 use crate::dispatch::{DecisionTrace, PathEntry, RunContext, Task};
-use crate::hardware::HardwareProfile;
+use crate::hardware::{HardwareProfile, WorkClass};
 use crate::peer::{PeerMesh, PeerSummary};
 use crate::process::{ProcessDelta, ProcessSnap};
 use crate::qos::{PriorityClass, QosGuard};
 use crate::sensors::SensorSource;
 use crate::session::{
-    GovernedHost, SpanTicket, qos_router_name, trim_reclaimables_by_deficit,
-    trim_reclaimables_to_limit,
+    GovernedHost, SpanTicket, TIER_ALL_CORES, TIER_P_CORES, qos_router_name, tier_router_name,
+    trim_reclaimables_by_deficit, trim_reclaimables_to_limit,
 };
 use crate::system::SystemSnap;
 
@@ -450,6 +450,7 @@ impl Host {
             job_id.clone(),
             1,
             Some((qos_router_name(&job_id), chosen_qos)),
+            None,
             false,
         );
         let step_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.step(&token)));
@@ -489,9 +490,10 @@ impl Host {
         op: impl Into<String>,
         threads: usize,
     ) -> Span {
-        self.start_span_scoped(actuator.into(), None, op.into(), threads, None, false)
+        self.start_span_scoped(actuator.into(), None, op.into(), threads, None, None, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_span_scoped(
         &self,
         actuator: String,
@@ -499,6 +501,7 @@ impl Host {
         op: String,
         threads: usize,
         qos_feedback: Option<(String, PriorityClass)>,
+        tier_feedback: Option<(String, String)>,
         allow_stride: bool,
     ) -> Span {
         let threads = threads.max(1);
@@ -523,7 +526,7 @@ impl Host {
             } else {
                 false
             };
-            let ticket = guard.begin_span(&op, Instant::now());
+            let ticket = guard.begin_span(&actuator, &op, Instant::now());
             (ticket, lightweight)
         };
         let start = if lightweight {
@@ -539,6 +542,7 @@ impl Host {
             op,
             threads,
             qos_feedback,
+            tier_feedback,
             ticket,
             start,
             lightweight,
@@ -568,13 +572,18 @@ impl Host {
             .qos
             .is_none()
             .then(|| (qos_router_name(&task.op), ctx.qos));
+        let tier_fb = (task.work_class == WorkClass::Elastic
+            && matches!(ctx.variant.as_str(), TIER_P_CORES | TIER_ALL_CORES))
+        .then(|| (tier_router_name(&task.op), ctx.variant.clone()));
+        let allow_stride = tier_fb.is_none();
         let span = self.start_span_scoped(
             task.actuator.clone(),
             None,
             task.op.clone(),
             ctx.threads,
             qos_fb,
-            true,
+            tier_fb,
+            allow_stride,
         );
         // Skip kernel QoS transitions on strided sub-ms micro-ops unless explicitly pinned.
         let _qos = (!span.lightweight || task.qos.is_some()).then(|| QosGuard::enter(ctx.qos));
@@ -612,6 +621,7 @@ impl Host {
             ctx.variant.clone(),
             ctx.threads,
             qos_fb,
+            None,
             true,
         );
         let _qos = (!span.lightweight || task.qos.is_some()).then(|| QosGuard::enter(ctx.qos));
@@ -646,13 +656,18 @@ impl Host {
         }
         let qos = ctx.qos;
         let qos_fb = task.qos.is_none().then(|| (qos_router_name(&task.op), qos));
+        let tier_fb = (task.work_class == WorkClass::Elastic
+            && matches!(ctx.variant.as_str(), TIER_P_CORES | TIER_ALL_CORES))
+        .then(|| (tier_router_name(&task.op), ctx.variant.clone()));
+        let allow_stride = tier_fb.is_none();
         let span = self.start_span_scoped(
             task.actuator.clone(),
             None,
             task.op.clone(),
             ctx.threads,
             qos_fb,
-            true,
+            tier_fb,
+            allow_stride,
         );
         let units = task.units.max(1);
         let fut = f(ctx);
@@ -726,6 +741,15 @@ impl Host {
         write_calibration_atomic(path.as_ref(), &self.export_calibration())
     }
 
+    /// Persist calibration to the configured `calibration_path` if auto-save is enabled.
+    pub fn flush_calibration(&self) -> std::io::Result<bool> {
+        let Some(ref guard) = self._auto_save else {
+            return Ok(false);
+        };
+        write_calibration_atomic(&guard.path, &self.export_calibration())?;
+        Ok(true)
+    }
+
     /// Load learned calibration snapshot from `path`.
     pub fn load_calibration(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
         let text = std::fs::read_to_string(path)?;
@@ -763,6 +787,7 @@ pub struct Span {
     op: String,
     threads: usize,
     qos_feedback: Option<(String, PriorityClass)>,
+    tier_feedback: Option<(String, String)>,
     ticket: SpanTicket,
     start: ProcessSnap,
     lightweight: bool,
@@ -775,7 +800,7 @@ impl Drop for Span {
         if !self.finished {
             self.host.control.sub_thread_demand(self.threads);
             let mut guard = self.host.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.cancel_span();
+            guard.cancel_span(&self.actuator);
         }
     }
 }
@@ -846,12 +871,17 @@ impl Span {
         if let Some(ref end) = end_opt {
             guard.sensors.record_process_snap(end);
         }
-        let isolated = guard.end_span_isolated(self.ticket);
+        let isolated = guard.end_span_isolated(&self.actuator, self.ticket);
         let qos_fb = self.qos_feedback.as_ref().map(|(r, c)| (r.as_str(), *c));
+        let tier_fb = self
+            .tier_feedback
+            .as_ref()
+            .map(|(r, v)| (r.as_str(), v.as_str()));
         guard.finish_delta(
             &self.actuator,
             self.router.as_deref(),
             qos_fb,
+            tier_fb,
             &self.op,
             self.threads,
             self.ticket.interval_ns,

@@ -1063,3 +1063,270 @@ fn sensor_ttl_cache_and_sub_ms_sampling_stride_cut_hot_path_overhead() {
     }
     assert_eq!(calls.load(Ordering::Relaxed) - before, 5);
 }
+
+#[test]
+fn measured_e_core_speed_ratio_and_snapshot_roundtrip() {
+    let hw = HardwareProfile::probe();
+    assert!(
+        hw.e_core_speed_ratio.is_finite()
+            && hw.e_core_speed_ratio >= 0.15
+            && hw.e_core_speed_ratio <= 1.0,
+        "measured e_core_speed_ratio out of bounds: {}",
+        hw.e_core_speed_ratio
+    );
+    if hw.efficiency_cores > 0 {
+        assert!(hw.barrier_e_core_breakeven() >= 1);
+    } else {
+        assert_eq!(hw.barrier_e_core_breakeven(), 0);
+    }
+    let snap = hw.to_snapshot();
+    let parsed = HardwareProfile::from_snapshot(&snap).expect("parse hardware snapshot");
+    assert!((parsed.e_core_speed_ratio - hw.e_core_speed_ratio).abs() < 1e-6);
+}
+
+#[test]
+fn elastic_tier_router_adapts_to_slo_policy_and_rejects_harmful_spillover() {
+    use trg::{Observation, Policy, PolicyPreset, Resource, Router, Variant};
+    use trg_host::WorkClass;
+
+    let hybrid: &'static HardwareProfile = Box::leak(Box::new(HardwareProfile {
+        logical_cores: 20,
+        physical_cores: 14,
+        performance_cores: 6,
+        efficiency_cores: 8,
+        cores_per_llc_domain: 14,
+        cache_line: 64,
+        l2_bytes: 1 << 20,
+        llc_bytes: 24 << 20,
+        numa_nodes: 1,
+        clock_hz: 3.0e9,
+        mem_latency_ns: 70.0,
+        fork_join_ns: 15_000,
+        bandwidth_knee: 4,
+        peak_read_bytes_per_ns: 48.0,
+        e_core_speed_ratio: 0.5,
+    }));
+
+    let mut host = GovernedHost::with_profile([Actuator::new("search", "cpu", 1.0, 0.25)], hybrid);
+    host.set_policy(Policy::from_preset(PolicyPreset::Interactive));
+
+    // Seed an observed workload where p_cores takes 6ms (1.0x wall, 1.0x cycles) and
+    // all_cores speeds up to 3.7ms (0.62x wall) at +80% cycle cost (1.8x CPU, 1.45x POWER).
+    let mut r = Router::new([
+        Variant::new("p_cores").switch_cost(0.10),
+        Variant::new("all_cores").switch_cost(0.10),
+    ])
+    .exploration_beta(0.0);
+    for _ in 0..4 {
+        r.observe(
+            "p_cores",
+            1.0,
+            &[(Resource::CPU, 1.0), (Resource::POWER, 1.0)],
+        );
+        r.observe(
+            "all_cores",
+            0.62,
+            &[(Resource::CPU, 1.80), (Resource::POWER, 1.45)],
+        );
+    }
+    host.register_router("__tier::elastic_search", r);
+    host.import_calibration("tier_wall_ns __tier::elastic_search 6000000\n");
+
+    let idle_obs = [
+        Observation::measured("cpu", 0.0).capacity(20.0),
+        Observation::measured("power", 0.0),
+    ];
+    let claim = Claim::named("search").visibility(4.0).on("search");
+    let dec = host
+        .governor
+        .decide(&idle_obs, std::slice::from_ref(&claim), &[]);
+
+    // 1. Loose 16ms SLO: p_cores (6ms) easily clears budget -> stays on p_cores to save cycles.
+    let (tier_loose, _) =
+        host.choose_tier("elastic_search", 1, Some(16_000_000.0), &dec, &idle_obs);
+    assert_eq!(tier_loose, "p_cores");
+
+    // 2. Tight 4.5ms SLO: p_cores (6ms) misses budget -> unlocks all_cores with zero oscillation.
+    let mut all_count = 0usize;
+    for _ in 0..10 {
+        let (tier, _) = host.choose_tier("elastic_search", 1, Some(4_500_000.0), &dec, &idle_obs);
+        if tier == "all_cores" {
+            all_count += 1;
+        }
+    }
+    assert_eq!(
+        all_count, 10,
+        "tight SLO must hold all_cores without oscillating"
+    );
+
+    // 3. Efficiency policy overrides tight SLO to protect cycles & battery.
+    host.set_policy(Policy::from_preset(PolicyPreset::Efficiency));
+    let (tier_eff, _) = host.choose_tier("elastic_search", 1, Some(4_500_000.0), &dec, &idle_obs);
+    assert_eq!(tier_eff, "p_cores");
+
+    // 4. Barrier-straggler workload: all_cores is SLOWER (1.25x wall) AND burns 1.6x cycles.
+    // Even under Interactive with an impossible 1ms SLO, TRG rejects harmful E-core spillover.
+    host.set_policy(Policy::from_preset(PolicyPreset::Interactive));
+    let mut barrier_r = Router::new([
+        Variant::new("p_cores").switch_cost(0.10),
+        Variant::new("all_cores").switch_cost(0.10),
+    ])
+    .exploration_beta(0.0);
+    for _ in 0..4 {
+        barrier_r.observe(
+            "p_cores",
+            1.0,
+            &[(Resource::CPU, 1.0), (Resource::POWER, 1.0)],
+        );
+        barrier_r.observe(
+            "all_cores",
+            1.25,
+            &[(Resource::CPU, 1.60), (Resource::POWER, 1.35)],
+        );
+    }
+    host.register_router("__tier::barrier_op", barrier_r);
+    host.import_calibration("tier_wall_ns __tier::barrier_op 6000000\n");
+
+    let (tier_barrier, _) = host.choose_tier("barrier_op", 1, Some(1_000_000.0), &dec, &idle_obs);
+    assert_eq!(
+        tier_barrier, "p_cores",
+        "strictly Pareto-dominated E-core barrier spillover must be rejected"
+    );
+
+    // 5. End-to-end GovernedHost::run with WorkClass::Elastic dispatches <=6T on p_cores and >6T on all_cores.
+    let threads_loose = host.run(
+        Task::interactive("search", "elastic_search", 1)
+            .work_class(WorkClass::Elastic)
+            .slo(Duration::from_millis(16)),
+        |ctx| {
+            assert_eq!(ctx.variant, "p_cores");
+            std::thread::scope(|s| {
+                for _ in 0..ctx.threads {
+                    s.spawn(|| {
+                        let t0 = std::time::Instant::now();
+                        let mut acc = 0u64;
+                        while t0.elapsed() < Duration::from_millis(6) {
+                            acc = acc.wrapping_add(1);
+                            std::hint::black_box(acc);
+                        }
+                    });
+                }
+            });
+            ctx.threads
+        },
+    );
+    assert!(
+        threads_loose <= 6,
+        "p_cores tier must cap at 6 P-cores, got {threads_loose}"
+    );
+
+    let threads_tight = host.run(
+        Task::interactive("search", "elastic_search", 1)
+            .work_class(WorkClass::Elastic)
+            .slo(Duration::from_millis(4)),
+        |ctx| {
+            assert_eq!(ctx.variant, "all_cores");
+            ctx.threads
+        },
+    );
+    assert!(
+        threads_tight > 6 && threads_tight <= 20,
+        "all_cores tier should unlock >6 threads under 4ms SLO, got {threads_tight}"
+    );
+}
+
+#[test]
+fn race_to_sleep_rejects_e_cores_when_static_power_dominates() {
+    use trg::{Observation, Policy, PolicyPreset, Resource, Router, Variant};
+    use trg_host::PriorityClass;
+
+    let mut host = GovernedHost::fast([Actuator::new("bg", "cpu", 1.0, 0.0).couples("power", 0.5)]);
+    host.set_policy(Policy::from_preset(PolicyPreset::Efficiency));
+    let claim_bg = Claim::named("bg_work").future_saving(0.3).on("bg");
+    let bat_obs = [
+        Observation::measured("cpu", 0.0).capacity(8.0),
+        Observation::measured("power", 2.5),
+    ];
+    let _ = host
+        .governor
+        .decide(&bat_obs, std::slice::from_ref(&claim_bg), &[]);
+    let bat_dec = host
+        .governor
+        .decide(&bat_obs, std::slice::from_ref(&claim_bg), &[]);
+
+    // High static platform draw: E-cores take 2.2x wall time and burn 1.55x MORE total Joules.
+    let mut r = Router::new([
+        Variant::new("normal").switch_cost(0.15),
+        Variant::new("efficient").switch_cost(0.15),
+        Variant::new("idle").switch_cost(0.15),
+    ])
+    .exploration_beta(0.0);
+    for _ in 0..4 {
+        r.observe(
+            "normal",
+            1.0,
+            &[(Resource::POWER, 1.0), (Resource::CPU, 1.0)],
+        );
+        r.observe(
+            "efficient",
+            2.2,
+            &[(Resource::POWER, 1.55), (Resource::CPU, 1.1)],
+        );
+        r.observe("idle", 3.0, &[(Resource::POWER, 2.0), (Resource::CPU, 1.2)]);
+    }
+    host.register_router("__qos::rts_op", r);
+
+    let qos = host.choose_qos("rts_op", false, &bat_dec, &bat_obs, &claim_bg);
+    assert_eq!(
+        qos,
+        PriorityClass::Normal,
+        "Race-to-Sleep must choose Normal when E-cores burn more total energy"
+    );
+}
+
+#[test]
+fn idle_actuator_caps_preserve_baseline_and_flush_calibration_writes_immediately() {
+    use trg::{Policy, PolicyPreset, Resource};
+    use trg_host::WorkClass;
+
+    let cal_path = std::env::temp_dir().join(format!(
+        "trg-flush-cal-{}-{}.txt",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&cal_path);
+
+    let host = HostConfig::new()
+        .fast_startup()
+        .policy(Policy::from_preset(PolicyPreset::Interactive))
+        .calibration_path(&cal_path)
+        .auto_save_calibration(true)
+        .build([
+            Actuator::new("search", Resource::CPU, 6.0, 0.25),
+            Actuator::new("scan", Resource::CPU, 2.0, 0.25),
+        ]);
+
+    // Running "scan" first idle-caps "search" to 0.0 during scan's decide.
+    let _ = host.run(Task::background("scan", "walk", 10), |ctx| ctx.threads);
+
+    // "search" must NOT cold-start from 0.0 (1 thread); it must start from its baseline (>=4T).
+    let hw_perf = HardwareProfile::fast().performance_cores.max(1);
+    let expected_min = hw_perf.min(6).div_ceil(2).max(1);
+    let first_search_threads = host.run(
+        Task::interactive("search", "fuzzy", 10_000).work_class(WorkClass::Elastic),
+        |ctx| ctx.threads,
+    );
+    assert!(
+        first_search_threads >= expected_min,
+        "idle cap from scan must not reset search to 1 thread: got {first_search_threads} (expected >= {expected_min})"
+    );
+
+    // Explicit flush writes calibration while Host is still alive (required for static LazyLock<Host>).
+    assert!(host.flush_calibration().expect("flush calibration"));
+    let written = std::fs::read_to_string(&cal_path).expect("read flushed calibration");
+    assert!(written.contains("hw logical_cores="));
+    let _ = std::fs::remove_file(&cal_path);
+}

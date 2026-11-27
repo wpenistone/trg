@@ -264,11 +264,21 @@ impl ProcessDelta {
         if !nominal_tdp_watts.is_finite() || nominal_tdp_watts <= 0.0 {
             return None;
         }
-        let cpu_ns = self.cpu_ns.or(self.thread_cpu_ns)?;
+        let cpu_ns = match self.cpu_ns.or(self.thread_cpu_ns) {
+            Some(ns) if ns > 0 => ns as f64,
+            _ if self.wall_ns >= 500_000.0 => {
+                let cyc = self.cycles.filter(|&c| c > 0)?;
+                if !nominal_hz.is_finite() || nominal_hz <= 0.0 {
+                    return None;
+                }
+                (cyc as f64 / nominal_hz) * 1e9
+            }
+            _ => return None,
+        };
         let f_ratio = live_clock_ratio(nominal_hz).unwrap_or(1.0).clamp(0.2, 2.0);
         let cores = HardwareProfile::current().physical_cores.max(1) as f64;
         let per_core_watts = nominal_tdp_watts / cores;
-        let uj = (per_core_watts * f_ratio.powi(3) * (cpu_ns as f64 * 1e-9) * 1e6).round();
+        let uj = (per_core_watts * f_ratio.powi(3) * (cpu_ns * 1e-9) * 1e6).round();
         (uj.is_finite() && uj >= 0.0).then_some((uj as u64, EnergyScope::Estimated))
     }
 }

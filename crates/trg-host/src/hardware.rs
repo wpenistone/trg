@@ -2,7 +2,10 @@ use std::sync::{Arc, Barrier, LazyLock, OnceLock};
 use std::time::Instant;
 
 use crate::process::ProcessSnap;
-use crate::topology::{Topology, cgroup_memory_limit, physical_perf_cpus};
+use crate::qos::{PriorityClass, QosGuard};
+use crate::topology::{
+    Topology, cgroup_memory_limit, physical_perf_cpus, sample_perf_and_eff_cpus,
+};
 
 /// Compile-time cache line width in bytes for the target architecture.
 pub const CACHE_LINE_BYTES: usize = if cfg!(target_arch = "aarch64") {
@@ -28,8 +31,10 @@ pub const fn item_footprint<T>(count: usize) -> usize {
 /// Roofline workload bottleneck class determining hardware concurrency ceilings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum WorkClass {
-    /// ALU/compute-bound work scaling across all physical performance cores.
+    /// Barrier-synchronized ALU/compute work scaling across physical performance cores.
     Compute,
+    /// Work-stealing parallel compute eligible for dynamic P-core vs all-core (P+E) tier routing.
+    Elastic,
     /// Cache-sensitive work sharing last-level cache capacity across concurrent threads.
     CacheResident { working_set_bytes: usize },
     /// Streaming DRAM-bandwidth-bound work saturating at `bandwidth_knee`.
@@ -67,6 +72,8 @@ pub struct HardwareProfile {
     pub bandwidth_knee: usize,
     /// Measured aggregate peak memory read bandwidth in bytes/ns (0 when unmeasured).
     pub peak_read_bytes_per_ns: f64,
+    /// Measured efficiency-core to performance-core throughput ratio in `(0, 1]` (`1.0` on symmetric CPUs, `0.0` when unprobed).
+    pub e_core_speed_ratio: f64,
 }
 
 static PROBED_PROFILE: OnceLock<HardwareProfile> = OnceLock::new();
@@ -111,7 +118,7 @@ impl HardwareProfile {
     /// Serialize this hardware profile into a compact text snapshot for disk caching.
     pub fn to_snapshot(&self) -> String {
         format!(
-            "hw logical_cores={} physical_cores={} performance_cores={} efficiency_cores={} cores_per_llc_domain={} cache_line={} l2_bytes={} llc_bytes={} numa_nodes={} clock_hz={:?} mem_latency_ns={:?} fork_join_ns={} bandwidth_knee={} peak_read_bytes_per_ns={:?}",
+            "hw logical_cores={} physical_cores={} performance_cores={} efficiency_cores={} cores_per_llc_domain={} cache_line={} l2_bytes={} llc_bytes={} numa_nodes={} clock_hz={:?} mem_latency_ns={:?} fork_join_ns={} bandwidth_knee={} peak_read_bytes_per_ns={:?} e_core_speed_ratio={:?}",
             self.logical_cores,
             self.physical_cores,
             self.performance_cores,
@@ -126,6 +133,7 @@ impl HardwareProfile {
             self.fork_join_ns,
             self.bandwidth_knee,
             self.peak_read_bytes_per_ns,
+            self.e_core_speed_ratio,
         )
     }
 
@@ -146,6 +154,7 @@ impl HardwareProfile {
         let mut fork_join_ns = None;
         let mut bandwidth_knee = None;
         let mut peak_read_bytes_per_ns = None;
+        let mut e_core_speed_ratio = None;
         for tok in line.split_whitespace().skip(1) {
             let (k, v) = tok.split_once('=')?;
             match k {
@@ -174,6 +183,12 @@ impl HardwareProfile {
                     peak_read_bytes_per_ns =
                         v.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
                 }
+                "e_core_speed_ratio" => {
+                    e_core_speed_ratio = v
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
+                }
                 _ => {}
             }
         }
@@ -198,6 +213,7 @@ impl HardwareProfile {
             fork_join_ns: fork_join_ns?,
             bandwidth_knee: bandwidth_knee?,
             peak_read_bytes_per_ns: peak_read_bytes_per_ns.unwrap_or(0.0),
+            e_core_speed_ratio: e_core_speed_ratio.unwrap_or(if eff == 0 { 1.0 } else { 0.0 }),
         })
     }
 
@@ -234,6 +250,7 @@ impl HardwareProfile {
         let by_log = self.logical_cores.max(1);
         match class {
             WorkClass::Compute => by_perf.min(by_log).clamp(1, 256),
+            WorkClass::Elastic => by_log.clamp(1, 256),
             WorkClass::MemoryBandwidth => self
                 .bandwidth_knee
                 .max(1)
@@ -256,6 +273,33 @@ impl HardwareProfile {
                     .clamp(1, 256)
             }
         }
+    }
+
+    /// Effective E-core relative throughput in `(0, 1]`, using measured ratio when probed.
+    pub fn effective_e_speed(&self) -> f64 {
+        if self.efficiency_cores == 0 {
+            return 1.0;
+        }
+        if self.e_core_speed_ratio.is_finite() && (0.05..=1.0).contains(&self.e_core_speed_ratio) {
+            return self.e_core_speed_ratio;
+        }
+        if let Some(probed) = PROBED_PROFILE.get()
+            && probed.e_core_speed_ratio.is_finite()
+            && (0.05..=1.0).contains(&probed.e_core_speed_ratio)
+        {
+            return probed.e_core_speed_ratio;
+        }
+        0.55
+    }
+
+    /// Minimum E-cores required for a static barrier loop across P+E to break even with P-cores alone.
+    pub fn barrier_e_core_breakeven(&self) -> usize {
+        if self.efficiency_cores == 0 {
+            return 0;
+        }
+        let r = self.effective_e_speed().clamp(0.05, 1.0);
+        let np = self.performance_cores.max(1) as f64;
+        ((np * (1.0 - r) / r).floor() as usize).saturating_add(1)
     }
 
     /// Hardware upper bound on concurrent interactive/memory-bound worker threads (P-cores + LLC domain).
@@ -345,6 +389,7 @@ impl HardwareProfile {
             fork_join_ns: 25_000,
             bandwidth_knee: topo.performance_cores.max(1),
             peak_read_bytes_per_ns: 0.0,
+            e_core_speed_ratio: if topo.efficiency_cores == 0 { 1.0 } else { 0.0 },
         }
     }
 
@@ -357,6 +402,7 @@ impl HardwareProfile {
         let fork_join_ns = measure_fork_join_ns(topo.performance_cores.max(1));
         let (bandwidth_knee, peak_read_bytes_per_ns) =
             measure_bandwidth_knee(topo.performance_cores.max(1), topo.llc_bytes);
+        let e_core_speed_ratio = measure_e_core_speed_ratio(topo.efficiency_cores);
         let clock_hz = measured_hz
             .or_else(|| (topo.clock_hz > 0.0).then_some(topo.clock_hz))
             .unwrap_or(3.0e9);
@@ -375,6 +421,7 @@ impl HardwareProfile {
             fork_join_ns,
             bandwidth_knee,
             peak_read_bytes_per_ns,
+            e_core_speed_ratio,
         }
     }
 }
@@ -661,6 +708,70 @@ fn parallel_read_bw(buf: &[u64], threads: usize, allowed: Option<&[usize]>) -> f
     reps[1]
 }
 
+fn measure_e_core_speed_ratio(efficiency_cores: usize) -> f64 {
+    if efficiency_cores == 0 {
+        return 1.0;
+    }
+    const ITERS: usize = 1_500_000;
+    let run_kernel = || -> f64 {
+        let mut reps = [0.0f64; 3];
+        for rep in &mut reps {
+            let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+            let mut y: u64 = 0x243F_6A88_85A3_08D3;
+            let t0 = Instant::now();
+            for _ in 0..ITERS {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                y ^= x >> 17;
+                y = y.rotate_left(13).wrapping_add(x);
+            }
+            std::hint::black_box(x ^ y);
+            *rep = t0.elapsed().as_nanos().max(1) as f64;
+        }
+        reps.sort_by(|a, b| a.total_cmp(b));
+        reps[1]
+    };
+
+    let (p_ns, e_ns) = if let Some((p_cpu, e_cpu)) = sample_perf_and_eff_cpus() {
+        std::thread::scope(|s| {
+            let p_h = s.spawn(move || {
+                pin_thread_to_core(0, Some(&[p_cpu]));
+                let _qos = QosGuard::enter(PriorityClass::Interactive);
+                run_kernel()
+            });
+            let p_res = p_h.join().unwrap_or(0.0);
+            let e_h = s.spawn(move || {
+                pin_thread_to_core(0, Some(&[e_cpu]));
+                let _qos = QosGuard::enter(PriorityClass::Efficient);
+                run_kernel()
+            });
+            let e_res = e_h.join().unwrap_or(0.0);
+            (p_res, e_res)
+        })
+    } else {
+        std::thread::scope(|s| {
+            let p_h = s.spawn(|| {
+                let _qos = QosGuard::enter(PriorityClass::Interactive);
+                run_kernel()
+            });
+            let p_res = p_h.join().unwrap_or(0.0);
+            let e_h = s.spawn(|| {
+                let _qos = QosGuard::enter(PriorityClass::Idle);
+                run_kernel()
+            });
+            let e_res = e_h.join().unwrap_or(0.0);
+            (p_res, e_res)
+        })
+    };
+
+    if p_ns > 0.0 && e_ns > 0.0 && p_ns.is_finite() && e_ns.is_finite() {
+        (p_ns / e_ns).clamp(0.15, 1.0)
+    } else {
+        0.55
+    }
+}
+
 fn xorshift64(mut x: u64) -> u64 {
     x ^= x << 13;
     x ^= x >> 7;
@@ -736,8 +847,10 @@ mod tests {
             fork_join_ns: 15_000,
             bandwidth_knee: 4,
             peak_read_bytes_per_ns: 64.0,
+            e_core_speed_ratio: 1.0,
         };
         assert_eq!(hw.thread_cap_for(WorkClass::Compute), 16);
+        assert_eq!(hw.thread_cap_for(WorkClass::Elastic), 32);
         assert_eq!(hw.thread_cap_for(WorkClass::MemoryBandwidth), 4);
         assert_eq!(
             hw.thread_cap_for(WorkClass::CacheResident {
@@ -748,5 +861,19 @@ mod tests {
         // 2 LLC domains * 96 MiB + 16 * 1 MiB = 208 MiB (not 16 * 96 MiB = 1.5 GiB).
         assert_eq!(hw.memory_quantum_bytes(), (208u64) << 20);
         assert!((hw.read_bytes_per_ns() - 16.0).abs() < 1e-9);
+        assert_eq!(hw.barrier_e_core_breakeven(), 0);
+
+        let hybrid = HardwareProfile {
+            logical_cores: 20,
+            physical_cores: 14,
+            performance_cores: 6,
+            efficiency_cores: 8,
+            e_core_speed_ratio: 0.5,
+            ..hw
+        };
+        assert_eq!(hybrid.thread_cap_for(WorkClass::Compute), 6);
+        assert_eq!(hybrid.thread_cap_for(WorkClass::Elastic), 20);
+        // 6 P-cores with r=0.5 need >6 E-cores (7) for a barrier loop to beat P-cores alone.
+        assert_eq!(hybrid.barrier_e_core_breakeven(), 7);
     }
 }
