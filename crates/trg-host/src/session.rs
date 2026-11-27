@@ -1388,6 +1388,11 @@ impl GovernedHost {
                     || threads >= self.profile.performance_cores.max(1).div_ceil(2))
             {
                 let wall_u = delta.wall_ns / u;
+                let all_unobserved = self
+                    .routers
+                    .get(tier_router)
+                    .and_then(|r| r.variant(TIER_ALL_CORES))
+                    .is_none_or(|v| v.wall_mass() <= 0.30);
                 let prior_wall = self
                     .routers
                     .get(tier_router)
@@ -1395,10 +1400,17 @@ impl GovernedHost {
                     .and_then(|v| v.wall_center())
                     .filter(|&w| w.is_finite() && w > 0.0)
                     .unwrap_or(1.0);
-                let base_wall = *self
-                    .baseline_tier_wall_ns
-                    .entry(tier_router.to_owned())
-                    .or_insert_with(|| (wall_u / prior_wall).max(1e-6));
+                let base_wall = {
+                    let entry = self
+                        .baseline_tier_wall_ns
+                        .entry(tier_router.to_owned())
+                        .or_insert_with(|| (wall_u / prior_wall).max(1e-6));
+                    // Keep warm p_cores anchored to 1.0 until all_cores has a real measurement.
+                    if tier_variant == TIER_P_CORES && all_unobserved && wall_u < *entry {
+                        *entry = wall_u.max(1e-6);
+                    }
+                    *entry
+                };
                 let wall_rel = (wall_u / base_wall).clamp(0.05, 100.0);
 
                 let mut tier_loads: Vec<(&str, f64)> = Vec::with_capacity(2);
@@ -1416,10 +1428,16 @@ impl GovernedHost {
                         .and_then(|v| v.load_center(Resource::CPU))
                         .filter(|&c| c.is_finite() && c > 0.0)
                         .unwrap_or(1.0);
-                    let base_cpu = *self
-                        .baseline_tier_cpu
-                        .entry(tier_router.to_owned())
-                        .or_insert_with(|| (c_u / prior_cpu).max(1e-6));
+                    let base_cpu = {
+                        let entry = self
+                            .baseline_tier_cpu
+                            .entry(tier_router.to_owned())
+                            .or_insert_with(|| (c_u / prior_cpu).max(1e-6));
+                        if tier_variant == TIER_P_CORES && all_unobserved && c_u < *entry {
+                            *entry = c_u.max(1e-6);
+                        }
+                        *entry
+                    };
                     tier_loads.push((Resource::CPU, (c_u / base_cpu).clamp(0.05, 100.0)));
                 }
                 if let Some(e_uj) = energy_total_uj {
